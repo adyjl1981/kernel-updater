@@ -190,6 +190,17 @@ class HardwareReport:
     hardware_devices: list[dict] = field(default_factory=list)
 
 
+def is_pci_network_controller(line):
+    """Classify the PCI class, never words in the vendor/device description."""
+    numeric_class = re.match(r"^\S+\s+.*?\[([0-9a-fA-F]{4})\]:", line)
+    if numeric_class:
+        return numeric_class[1].startswith("02")
+    # Retain support for inventories without numeric class IDs. Only inspect
+    # the class label immediately after the address, before the description.
+    return bool(re.match(r"^\S+\s+(?:Ethernet|Network|Wireless) controller\b",
+                         line, re.I))
+
+
 class Scanner:
     def __init__(self, sys_root="/sys", proc_root="/proc", boot_root="/boot", runner=None, etc_root="/etc"):
         self.sys = Path(sys_root); self.proc = Path(proc_root); self.boot = Path(boot_root)
@@ -302,7 +313,7 @@ class Scanner:
         categories = {
             "Storage and boot": [x for x in pci if re.search(r"storage|sata|nvme|raid|scsi", x, re.I)],
             "Graphics/display": [x for x in pci if re.search(r"vga|display|3d", x, re.I)],
-            "Ethernet/Wi-Fi": [x for x in pci if re.search(r"ethernet|network|wireless", x, re.I)],
+            "Ethernet/Wi-Fi": [x for x in pci if is_pci_network_controller(x)],
             "Audio": [x for x in pci if re.search(r"audio|multimedia", x, re.I)],
             "Bluetooth": [x for x in usb if "bluetooth" in x.lower()],
             "Input devices": [x for x in usb if re.search(r"keyboard|mouse|input|touch|tablet", x, re.I)],
@@ -311,7 +322,7 @@ class Scanner:
         }
         network_devices = []
         for block in re.split(r"(?=^\S)", pci_raw, flags=re.M):
-            if not re.search(r"ethernet|network|wireless", block.split("\n")[0], re.I):
+            if not is_pci_network_controller(block.split("\n")[0]):
                 continue
             drivers = re.findall(r"Kernel driver in use:\s*(\S+)", block)
             candidates = re.findall(r"Kernel modules:\s*([^\n]+)", block)

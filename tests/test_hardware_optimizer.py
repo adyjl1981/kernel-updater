@@ -298,6 +298,36 @@ class NetworkInventoryTests(unittest.TestCase):
     fixture = HardwareScannerTests.fixture
 
     @mock.patch.object(hw.shutil, "which", return_value="/fixture/tool")
+    def test_gna_is_not_a_network_adapter_but_ethernet_and_wifi_are(self, unused):
+        gna = "00:08.0 System peripheral [0880]: Intel Corporation Gaussian Mixture Model and Neural Network Accelerator (GNA) [8086:4e11]"
+        ethernet = "01:00.0 Ethernet controller [0200]: Realtek RTL8111 [10ec:8168]"
+        wifi = "02:00.0 Network controller [0280]: MEDIATEK MT7921 [14c3:7961]"
+        scanner = self.fixture({
+            ("lspci", "-nnk"): (gna + "\n\n" + ethernet +
+                "\n\tKernel driver in use: r8169\n\n" + wifi +
+                "\n\tKernel driver in use: mt7921e\n"),
+        }, with_devices=False)
+        report = scanner.scan()
+        self.assertEqual(report.categories["Ethernet/Wi-Fi"], [ethernet, wifi])
+        self.assertEqual(report.network_devices, [
+            {"device": ethernet, "drivers": ["r8169"]},
+            {"device": wifi, "drivers": ["mt7921e"]}])
+        self.assertIn(gna, report.pci_devices)
+
+    def test_network_class_detection_ignores_description_keywords(self):
+        cases = {
+            "00:08.0 System peripheral: Neural Network Accelerator": False,
+            "00:08.0 System peripheral [0880]: Wireless Network controller": False,
+            "03:00.0 Network controller": True,
+            "0000:03:00.0 Ethernet controller: Example": True,
+            "03:00.0 Other network controller [0280]: Example": True,
+            "": False,
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(hw.is_pci_network_controller(line), expected)
+
+    @mock.patch.object(hw.shutil, "which", return_value="/fixture/tool")
     def test_unbound_pci_adapter_retains_candidate_module(self, unused):
         scanner = self.fixture({
             ("lspci", "-nnk"): "03:00.0 Network controller [0280]: Example [1234:5678]\n"
