@@ -339,7 +339,7 @@ submenu 'Advanced options for Ubuntu' {
         proc = mock.Mock(pid=123456)
         with mock.patch.object(gui.os, "killpg") as kill, mock.patch.object(gui.threading, "Event"):
             gui.terminate_build_group(proc)
-        self.assertEqual(kill.call_args_list, [mock.call(123456, signal.SIGTERM), mock.call(123456, signal.SIGKILL)])
+        self.assertEqual(kill.call_args_list, [mock.call(123456, signal.SIGTERM), mock.call(123456, signal.SIGCONT), mock.call(123456, signal.SIGKILL)])
         proc.wait.assert_called_once()
 
 
@@ -360,7 +360,8 @@ class GuiStateTests(unittest.TestCase):
         app.log_queue = queue.Queue()
         app.ui_queue = queue.Queue()
         app.reads_pending = set()
-        app.start_btn, app.stop_btn, app.install_btn = mock.Mock(), mock.Mock(), mock.Mock()
+        app.start_btn, app.stop_btn, app.install_btn, app.pause_btn = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+        app.build_paused = False
         app.build_output = []
         app.output_window = app.output_text = None
         app.build_status_label = mock.Mock()
@@ -542,7 +543,7 @@ elif name == "gpg":
             print("[GNUPG:] BADSIG 38DBBDC86092693E Greg Kroah-Hartman")
             sys.exit(1)
         if not marker.exists():
-            print("[GNUPG:] NO_PUBKEY 38DBBDC86092693E")
+            print("[GNUPG:] NO_PUBKEY " + signer[-16:])
             sys.exit(2)
         print("[GNUPG:] VALIDSIG " + signer + " 0 0 0 0 0 0 0 0")
 elif name == "perl":
@@ -652,6 +653,33 @@ class ShellIntegrationTests(unittest.TestCase):
         self.assertTrue(any("https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz" in args for name, args in commands))
         self.assertTrue(any("torvalds@kernel.org" in args for name, args in commands))
         self.assertTrue((self.root / "kernel-build/linux-7.3/.kernel-manager-complete").is_file())
+
+    def test_base_release_also_accepts_pinned_greg_signature(self):
+        self.build("--kernel-version", "7.3", KERNEL_TEST_VERSION="7.3")
+        self.assertTrue(any("gregkh@kernel.org" in args for name, args in self.commands()))
+
+    def test_base_release_accepts_cached_greg_without_key_fetch(self):
+        keyring = self.root / "kernel-build/.gnupg"
+        keyring.mkdir(parents=True)
+        (keyring / "trusted.key").write_text("key")
+        self.build("--kernel-version", "7.3", KERNEL_TEST_VERSION="7.3")
+        self.assertFalse(any("--locate-keys" in args for name, args in self.commands()))
+
+    def test_base_release_rejects_unknown_signer_already_in_keyring(self):
+        keyring = self.root / "kernel-build/.gnupg"
+        keyring.mkdir(parents=True)
+        (keyring / "trusted.key").write_text("key")
+        result = self.run_script("build-custom-kernel.sh", "--kernel-version", "7.3",
+                                 KERNEL_TEST_SIGNER="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected key", result.stdout)
+        self.assertFalse(any(name == "tar" for name, args in self.commands()))
+
+    def test_base_release_rejects_unknown_missing_signer(self):
+        result = self.run_script("build-custom-kernel.sh", "--kernel-version", "7.3",
+                                 KERNEL_TEST_SIGNER="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("--locate-keys" in args for name, args in self.commands()))
 
     def test_explicit_point_release_skips_latest_lookup(self):
         self.build("--kernel-version", "9.9.9")

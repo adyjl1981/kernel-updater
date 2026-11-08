@@ -403,12 +403,13 @@ def build_log_files():
 # ---------------------------------------------------------------------------
 
 class KernelInfo:
-    def __init__(self, version, apt_managed, running, size_str, manager=None):
+    def __init__(self, version, apt_managed, running, size_str, manager=None, removal_reason=""):
         self.version = version
         self.apt_managed = apt_managed
         self.running = running
         self.size_str = size_str
         self.manager = manager or ("apt" if apt_managed else "custom")
+        self.removal_reason = removal_reason
 
 
 def package_manager_for_kernel(version):
@@ -446,7 +447,9 @@ def list_installed_kernels():
             size = subprocess.check_output(["du", "-sh", str(entry)], text=True).split()[0]
         except (OSError, subprocess.SubprocessError):
             size = "?"
-        kernels.append(KernelInfo(entry.name, manager == "apt", entry.name == current, size, manager))
+        kernel = KernelInfo(entry.name, manager == "apt", entry.name == current, size, manager)
+        kernel.removal_reason = kernel_removal_reason(kernel, current)
+        kernels.append(kernel)
     return kernels
 
 
@@ -493,10 +496,28 @@ def latest_stable_version() -> str | None:
 
 def installed_kernel_packages(version):
     proc = run_command(["dpkg-query", "-W", "-f=${binary:Package}\t${db:Status-Status}\n"])
-    pattern = re.compile(r"linux-(?:image(?:-unsigned)?|headers|modules(?:-extra)?)-" + re.escape(version) + r"(?::[\w-]+)?")
+    pattern = re.compile(r"linux-(?:image(?:-unsigned)?|headers|modules(?:-extra)?|main-modules-zfs)-" + re.escape(version) + r"(?::[\w-]+)?")
     return [name for line in proc.stdout.splitlines() if "\t" in line
             for name, status in [line.split("\t", 1)]
             if status == "installed" and pattern.fullmatch(name)]
+
+
+def kernel_removal_reason(kernel, current):
+    """Read-only eligibility hint; deletion still rechecks all safeguards."""
+    if kernel.running or kernel.version == current:
+        return "Protected: currently running kernel."
+    if kernel.manager not in ("apt", "custom"):
+        return f"Protected: {kernel.manager} ownership; use the distribution package manager."
+    if not Path(f"/boot/vmlinuz-{current}").is_file():
+        return "Protected: cannot verify the running kernel's boot image as a fallback."
+    if kernel.manager == "apt":
+        try:
+            packages = installed_kernel_packages(kernel.version)
+        except (OSError, RuntimeError) as error:
+            return f"Protected: cannot inspect installed packages: {error}"
+        if not any(p.startswith("linux-image-") for p in packages):
+            return "Residual modules/package records: no installed image package; review cleanup manually."
+    return ""
 
 
 def delete_kernel(kernel: KernelInfo, env: dict, log_fn):
@@ -775,6 +796,8 @@ class KernelManagerApp:
         self.reads_pending = set()
         self.kernels = []
         self.build_cancellable = False
+        self.build_paused = False
+        self.build_pausable = False
         self.cancel_thread = None
         self.built_kernel_dir = None  # set once a build finishes successfully
         self._prev_cpu_times = None
@@ -1425,6 +1448,9 @@ class KernelManagerApp:
             return False
         self.operation_lock = handle
         self.busy = name
+        self.build_paused = False
+        self.build_pausable = False
+        self.pause_btn.configure(text="Pause", state="disabled")
         self.start_btn.configure(state="disabled")
         self.install_btn.configure(state="disabled")
         return True
@@ -1436,6 +1462,9 @@ class KernelManagerApp:
         self.busy = None
         self.build_proc = None
         self.build_cancellable = False
+        self.build_paused = False
+        self.build_pausable = False
+        self.pause_btn.configure(text="Pause", state="disabled")
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         ready = self.built_kernel_dir and (Path(self.built_kernel_dir) / ".kernel-manager-complete").is_file()
@@ -1483,7 +1512,9 @@ class KernelManagerApp:
         ttk.Button(toolbar, text="Refresh", command=self.refresh_installed).pack(side="left")
         ttk.Button(toolbar, text="Check for kernel.org updates",
                    command=self.check_for_updates).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="Delete Selected", command=self.on_delete_selected).pack(side="left")
+        self.delete_kernel_btn = ttk.Button(toolbar, text="Delete Selected",
+                                            command=self.on_delete_selected, state="disabled")
+        self.delete_kernel_btn.pack(side="left")
 
         toolbar2 = ttk.Frame(frame)
         toolbar2.pack(fill="x", pady=(0, 6))
@@ -1497,17 +1528,30 @@ class KernelManagerApp:
         self.update_label = ttk.Label(frame, text="", style="Status.TLabel")
         self.update_label.pack(fill="x", pady=(0, 6))
 
-        columns = ("version", "type", "running", "size")
+        self.removal_label = ttk.Label(frame, text="Select one kernel to see removal eligibility.",
+                                       wraplength=800)
+        self.removal_label.pack(fill="x", pady=(0, 6))
+        columns = ("version", "type", "running", "size", "removal")
         tree_frame, self.tree = scrolled_tree(frame, columns=columns, show="headings", height=14)
         for col, label, width in [
             ("version", "Version", 220),
             ("type", "Source", 140),
             ("running", "Running", 90),
             ("size", "Modules size", 110),
+            ("removal", "Removal", 420),
         ]:
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, anchor="w")
+        self.tree.configure(selectmode="browse")
+        self.tree.bind("<<TreeviewSelect>>", lambda event: self._kernel_selection_changed())
         tree_frame.pack(fill="both", expand=True)
+
+    def _kernel_selection_changed(self):
+        selected = self.tree.selection()
+        kernel = next((k for k in self.kernels if len(selected) == 1 and k.version == selected[0]), None)
+        reason = kernel.removal_reason if kernel else "Select one kernel to see removal eligibility."
+        self.delete_kernel_btn.configure(state="normal" if kernel and not reason else "disabled")
+        self.removal_label.configure(text=reason or "Eligible for removal; package and boot safeguards are rechecked before deletion.")
 
     def refresh_installed(self):
         def done(kernels):
@@ -1517,7 +1561,9 @@ class KernelManagerApp:
             for k in kernels:
                 source = "custom-built" if k.manager == "custom" else f"{k.manager}-managed"
                 self.tree.insert("", "end", iid=k.version, values=(
-                    k.version, source, "✓ running" if k.running else "", k.size_str))
+                    k.version, source, "✓ running" if k.running else "", k.size_str,
+                    k.removal_reason or "Eligible (checked again before removal)"))
+            self._kernel_selection_changed()
             self.refresh_mok_tab()
         self._read_async("Installed kernels", list_installed_kernels, done)
 
@@ -1543,13 +1589,16 @@ class KernelManagerApp:
 
     def on_delete_selected(self):
         sel = self.tree.selection()
-        if not sel:
-            messagebox.showinfo("Delete kernel", "Select a kernel first.")
+        if len(sel) != 1:
+            messagebox.showinfo("Delete kernel", "Select exactly one kernel first.")
             return
         version = sel[0]
         kernels = {k.version: k for k in self.kernels}
         kernel = kernels.get(version)
         if kernel is None:
+            return
+        if kernel.removal_reason:
+            messagebox.showinfo("Delete kernel", kernel.removal_reason)
             return
         if kernel.manager not in ("apt", "custom"):
             messagebox.showerror("Delete kernel", "Use the distribution package manager for this kernel.")
@@ -1672,6 +1721,8 @@ class KernelManagerApp:
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(btn_frame, text="Stop", command=self.stop_build, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
+        self.pause_btn = ttk.Button(btn_frame, text="Pause", command=self.toggle_build_pause, state="disabled")
+        self.pause_btn.pack(side="left", padx=6)
         self.install_btn = ttk.Button(btn_frame, text="Install Now", command=self.start_install, state="disabled", style="Accent.TButton")
         self.install_btn.pack(side="left", padx=6)
 
@@ -1892,9 +1943,11 @@ class KernelManagerApp:
                         self.log_queue.put(line)
                         if kind == "build" and line.startswith("KERNEL_MANAGER_STATUS="):
                             status = line.rstrip("\n").split("=", 1)[1]
-                            self._dispatch(lambda value=status: self.build_status_label.configure(text=value))
+                            self._dispatch(lambda value=status: self._show_build_status(value))
                         if kind == "build" and line.strip() == "KERNEL_MANAGER_CANCELLABLE=1":
                             self._dispatch(self._allow_build_stop)
+                        if kind == "build" and line.strip() == "KERNEL_MANAGER_PAUSABLE=1":
+                            self._dispatch(self._allow_build_pause)
                         if kind == "build" and line.startswith("KERNEL_MANAGER_BUILD_DIR="):
                             candidate = Path(line.rstrip("\n").split("=", 1)[1])
                             if candidate.parent.resolve() == KERNEL_BUILD_DIR.resolve() and (candidate / ".kernel-manager-complete").is_file():
@@ -1948,10 +2001,42 @@ class KernelManagerApp:
             self._append_log("Installed. Verify the boot menu, signatures, and fallback before rebooting.\n")
         self._finish_operation()
 
+    def _allow_build_pause(self):
+        if self.busy == "build" and self.build_cancellable:
+            self.build_pausable = True
+            self.pause_btn.configure(state="normal")
+
+    def _show_build_status(self, text):
+        self._active_build_status = text
+        if not self.build_paused:
+            self.build_status_label.configure(text=text)
+
+    def toggle_build_pause(self):
+        if self.busy != "build" or not self.build_cancellable or not self.build_pausable or self.build_proc is None:
+            return
+        proc = self.build_proc
+        if proc.poll() is not None:
+            return
+        paused = not self.build_paused
+        try:
+            os.killpg(proc.pid, signal.SIGSTOP if paused else signal.SIGCONT)
+        except ProcessLookupError:
+            return  # Completion already queued; let the normal finish handler reset UI.
+        except OSError as error:
+            messagebox.showerror("Pause build", str(error))
+            return
+        self.build_paused = paused
+        self.pause_btn.configure(text="Resume" if paused else "Pause")
+        self.build_status_label.configure(text=("Build paused — memory retained; keep Kernel Manager open"
+                                                if paused else getattr(self, "_active_build_status", "Build running")))
+        self._append_log("\n[build paused]\n" if paused else "\n[build resumed]\n")
+
     def stop_build(self):
         if self.busy == "build" and self.build_cancellable and self.build_proc:
             self._append_log("\n[stopping build and its child processes...]\n")
             self.stop_btn.configure(state="disabled")
+            self.pause_btn.configure(state="disabled")
+            self.build_pausable = False
             self.build_cancellable = False
             proc = self.build_proc
             thread = threading.Thread(target=terminate_build_group, args=(proc,), daemon=True)
@@ -2246,6 +2331,9 @@ def terminate_build_group(proc):
     """Only used after the privileged dependency phase has completed."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
+        # A stopped group cannot handle SIGTERM until continued. Queue TERM
+        # first, then wake it so Stop also works while the build is paused.
+        os.killpg(proc.pid, signal.SIGCONT)
     except ProcessLookupError:
         return
     # Give compiler children time to exit, then reap anything still in the group.

@@ -286,5 +286,18 @@ For command-line builds, use `./build-custom-kernel.sh --kernel-version 7.3`
 Only final numeric releases are accepted; release candidates and custom URLs are
 not supported. A missing archive or failed signature stops the build rather than
 substituting another version. Existing source trees remain preserved.
-Base releases use Linus Torvalds's pinned signing fingerprint; stable updates
-retain Greg Kroah-Hartman's pinned key and the existing verification workflow.
+Base releases accept either Linus Torvalds's or Greg Kroah-Hartman's pinned
+signing fingerprint; stable updates retain Greg Kroah-Hartman's pinned key and the existing verification workflow.
+
+### Pause and resume a running build
+
+Once compilation starts, click **Pause** to suspend the build and its compiler
+children. The same button changes to **Resume**, which continues the same build.
+Pausing releases CPU time but retains memory and the operation lock. Keep Kernel
+Manager open; pausing does not save a restartable build across closing the app,
+logging out or rebooting. Kernel installation remains unavailable while paused.
+
+Pause is disabled during dependency checks, downloads and configuration, so it
+cannot suspend network operations with timeouts or an installation. **Stop** works
+while paused and terminates the build; it is different from Pause. Starting after
+Stop still creates a new build tree under the existing build policy.

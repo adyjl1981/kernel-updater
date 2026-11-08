@@ -258,8 +258,9 @@ if [[ ! -f "$TARBALL" ]]; then
   mv -- "$TARBALL.part" "$TARBALL"
 fi
 
-# Verify against the pinned release signer: Linus for base releases, Greg
-# for stable updates. WKD addresses and full fingerprints are published at
+# Verify against pinned release signers. Base tarballs may be signed by
+# Linus or Greg; stable updates retain the existing Greg-only policy.
+# WKD addresses and full fingerprints are published at
 # https://www.kernel.org/signature.html.
 # Do not infer trust from a key ID in the downloaded signature.
 SIGNER=647F28654894E3BD457199BE38DBBDC86092693E
@@ -267,6 +268,10 @@ SIGNER_WKD=gregkh@kernel.org
 if [[ "$KVER" =~ ^[0-9]+\.[0-9]+$ ]]; then
   SIGNER=ABAF11C65A2970B130ABE3C479BE3E4300411886
   SIGNER_WKD=torvalds@kernel.org
+fi
+ALLOWED_SIGNERS=("$SIGNER")
+if [[ "$KVER" =~ ^[0-9]+\.[0-9]+$ ]]; then
+  ALLOWED_SIGNERS+=(647F28654894E3BD457199BE38DBBDC86092693E)
 fi
 GPG_DIR="$SRC_DIR/.gnupg"
 mkdir -p "$GPG_DIR"
@@ -314,6 +319,21 @@ echo "KERNEL_MANAGER_STATUS=Cryptographically verifying the downloaded kernel so
 VERIFY_STATUS=""
 if ! VERIFY_STATUS=$(verify_source_signature); then
   if printf '%s\n' "$VERIFY_STATUS" | grep -q '^\[GNUPG:\] NO_PUBKEY '; then
+    # Missing-key IDs only select a candidate from the pinned allowlist.
+    # Trust still requires the complete WKD and VALIDSIG fingerprints below.
+    missing_signer=""
+    for candidate in "${ALLOWED_SIGNERS[@]}"; do
+      if printf '%s\n' "$VERIFY_STATUS" | grep -Fqx "[GNUPG:] NO_PUBKEY ${candidate: -16}"; then
+        missing_signer="$candidate"
+        break
+      fi
+    done
+    [[ -n "$missing_signer" ]] || err "The signature requires a key outside the approved release signer list."
+    SIGNER="$missing_signer"
+    case "$SIGNER" in
+      ABAF11C65A2970B130ABE3C479BE3E4300411886) SIGNER_WKD=torvalds@kernel.org ;;
+      647F28654894E3BD457199BE38DBBDC86092693E) SIGNER_WKD=gregkh@kernel.org ;;
+    esac
     acquire_rc=0
     acquire_expected_signer || acquire_rc=$?
     if (( acquire_rc == 2 )); then
@@ -333,7 +353,7 @@ if ! VERIFY_STATUS=$(verify_source_signature); then
     err "Kernel source has a bad or invalid signature and may be corrupt or tampered with. Source archive retained at $SRC_DIR/$TARBALL"
   fi
 fi
-printf '%s\n' "$VERIFY_STATUS" | awk -v key="$SIGNER" '$2 == "VALIDSIG" && ($3 == key || $NF == key) {ok=1} END {exit !ok}' || \
+printf '%s\n' "$VERIFY_STATUS" | awk -v keys="${ALLOWED_SIGNERS[*]}" 'BEGIN {n=split(keys, allowed, " ")} $1 == "[GNUPG:]" && $2 == "VALIDSIG" {for (i=1; i<=n; i++) if ($3 == allowed[i] || $NF == allowed[i]) ok=1} END {exit !ok}' || \
   err "The source signature is valid but was made by an unexpected key. Source archive retained at $SRC_DIR/$TARBALL"
 log "Kernel source signature is valid and matches the trusted kernel.org release signer"
 echo "KERNEL_MANAGER_STATUS=Kernel source signature verified."
@@ -477,6 +497,7 @@ log "Building kernel ${KVER}${LOCALVERSION} with ${JOBS} parallel jobs (this wil
 
 BUILD_LOG="$SRC_DIR/build-${KVER}${LOCALVERSION}.log"
 
+echo "KERNEL_MANAGER_PAUSABLE=1"
 time make -j"$JOBS" "${MAKE_ARGS[@]}" 2>&1 | tee "$BUILD_LOG"
 
 ### ---------- 9. Ready to install --------------------------------------------
