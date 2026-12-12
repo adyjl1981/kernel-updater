@@ -496,7 +496,7 @@ def latest_stable_version() -> str | None:
 
 def installed_kernel_packages(version):
     proc = run_command(["dpkg-query", "-W", "-f=${binary:Package}\t${db:Status-Status}\n"])
-    pattern = re.compile(r"linux-(?:image(?:-unsigned)?|headers|modules(?:-extra)?|main-modules-zfs)-" + re.escape(version) + r"(?::[\w-]+)?")
+    pattern = re.compile(r"linux-(?:image(?:-unsigned)?|headers|modules(?:-extra)?|main-modules-(?:zfs|v4l2loopback))-" + re.escape(version) + r"(?::[\w-]+)?")
     return [name for line in proc.stdout.splitlines() if "\t" in line
             for name, status in [line.split("\t", 1)]
             if status == "installed" and pattern.fullmatch(name)]

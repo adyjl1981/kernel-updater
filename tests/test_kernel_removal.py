@@ -100,3 +100,46 @@ class KernelRemovalTests(unittest.TestCase):
             with mock.patch.object(gui, 'installed_kernel_packages', side_effect=RuntimeError('query failed')):
                 self.assertIn('cannot inspect', gui.kernel_removal_reason(
                     gui.KernelInfo('6.1', True, False, '?'), '6.2'))
+
+
+    def test_v4l2loopback_package_mapping_is_exact_and_installed_only(self):
+        prefix = 'linux-main-modules-v4l2loopback-'
+        package = prefix + '7.0.0-43-generic:amd64'
+        data = '\n'.join([
+            package + '\tinstalled',
+            prefix + '7.0.0-42-generic\tinstalled',
+            prefix + '7.0.0-43-generic-extra\tinstalled',
+            prefix + '7.0.0-43-generic:arm64\tconfig-files',
+            'v4l2loopback-dkms\tinstalled',
+            'linux-generic\tinstalled'])
+        with mock.patch.object(gui, 'run_command', return_value=result(data)):
+            self.assertEqual(gui.installed_kernel_packages('7.0.0-43-generic'), [package])
+
+    def test_screenshot_v4l2loopback_removal_and_unrelated_package_guard(self):
+        release = '7.0.0-43-generic'
+        packages = [prefix + release for prefix in (
+            'linux-headers-', 'linux-image-', 'linux-main-modules-zfs-',
+            'linux-modules-', 'linux-main-modules-v4l2loopback-')]
+        data = ''.join(p + '\tinstalled\n' for p in packages)
+        for extra in ('', 'Remv unrelated-app\n', 'Remv linux-image-generic\n',
+                      'Remv linux-main-modules-v4l2loopback-7.0.0-42-generic\n'):
+            with self.subTest(extra=extra), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(gui, 'running_kernel', return_value='7.3.3-custom'))
+                stack.enter_context(mock.patch.object(gui, 'package_manager_for_kernel', return_value='apt'))
+                stack.enter_context(mock.patch.object(gui.Path, 'is_file', return_value=True))
+                stack.enter_context(mock.patch.object(gui, 'grub_update_command', return_value=['update-grub']))
+                stack.enter_context(mock.patch.object(gui, 'read_grub_config', return_value=''))
+                def command(args, *unused):
+                    if args[0] == 'dpkg-query':
+                        return result(data)
+                    return result(''.join('Purg ' + p + '\n' for p in packages) + extra)
+                run = stack.enter_context(mock.patch.object(gui, 'run_command', side_effect=command))
+                kernel = gui.KernelInfo(release, True, False, '?')
+                if extra:
+                    with self.assertRaisesRegex(RuntimeError, 'other packages'):
+                        gui.delete_kernel(kernel, {}, lambda text: None)
+                    self.assertFalse(any(c.args[0][0] == 'sudo' for c in run.call_args_list))
+                else:
+                    gui.delete_kernel(kernel, {}, lambda text: None)
+                    self.assertIn(mock.call(['sudo', '-A', 'apt-get', 'purge', '-y', *packages],
+                                            {}, mock.ANY), run.call_args_list)
